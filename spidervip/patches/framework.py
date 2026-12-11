@@ -28,10 +28,12 @@ class PatchFile:
     local: Path
     remote: str
     mode: str = "644"
+    binary: bool = False          # sent byte for byte (no line-ending fix)
 
     def data(self) -> bytes:
+        raw = self.local.read_bytes()
         # Shell scripts must reach the box with LF line endings.
-        return self.local.read_bytes().replace(b"\r\n", b"\n")
+        return raw if self.binary else raw.replace(b"\r\n", b"\n")
 
     def md5(self) -> str:
         return hashlib.md5(self.data()).hexdigest()  # noqa: S324 — integrity check only
@@ -110,7 +112,8 @@ def status(rx, p: Patch) -> Dict[str, object]:
             disabled = True
         elif line.startswith("LOG "):
             logs.append(line[4:])
-    installed = len(present) == len(p.files) and hook > 0
+    # A patch without a boot hook (started only by hand) is installed once its files are there.
+    installed = len(present) == len(p.files) and (hook > 0 or not p.hook_line)
     state = {
         "id": p.id,
         "installed": installed,

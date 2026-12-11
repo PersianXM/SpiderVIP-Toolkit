@@ -34,7 +34,7 @@ class Files:
 
 
 def test_registry_has_watchdog_and_frequency_patch():
-    assert [p.id for p in PATCHES] == ["audio_watch", "dish_guard", "freq_auto"]
+    assert [p.id for p in PATCHES] == ["audio_watch", "dish_guard", "freq_auto", "mem_test"]
     dg = BY_ID["dish_guard"]
     assert dg.available and dg.box_dir == "/data/dish_guard" and dg.hook_tag == "dish_guard"
     assert dg.hook_line == "python3 /data/dish_guard/dish_guard.py >/dev/null 2>&1 &  # dish_guard"
@@ -359,10 +359,10 @@ def test_patches_webapp_and_console_mount(tmp_path: Path):
     app = create_app(session_factory=lambda h, u, p: (Rx("NOFILE - x\nHOOK 0\nRUN no\n"), Files()))
     c = app.test_client()
     assert c.get("/").status_code == 200
-    assert [p["id"] for p in c.get("/api/patches").get_json()["patches"]] == ["audio_watch", "dish_guard", "freq_auto"]
+    assert [p["id"] for p in c.get("/api/patches").get_json()["patches"]] == ["audio_watch", "dish_guard", "freq_auto", "mem_test"]
     assert c.post("/api/status", json={}).status_code == 400
     st = c.post("/api/status", json={"host": "10.0.0.1"}).get_json()
-    assert st["ok"] and set(st["status"]) == {"audio_watch", "dish_guard", "freq_auto"}
+    assert st["ok"] and set(st["status"]) == {p.id for p in PATCHES if p.available}
     assert c.post("/api/install", json={"host": "10.0.0.1", "id": "nope"}).status_code == 400
     run = c.post("/api/run", json={"host": "10.0.0.1", "id": "freq_auto"}).get_json()
     assert run["ok"]
@@ -381,3 +381,65 @@ def test_patches_webapp_and_console_mount(tmp_path: Path):
     assert b'src="/patches/static/patches.js"' in page.data
     lst = console.get("/patches/api/patches")
     assert lst.status_code == 200 and json.loads(lst.data)["ok"] is True
+
+
+def test_mem_test_patch_is_manual_only_and_binary_safe(tmp_path: Path):
+    mt = BY_ID["mem_test"]
+    assert not mt.hook_line and not mt.start_cmd and mt.run_cmd and mt.report_file
+    assert [f.remote for f in mt.files] == ["/data/mem_test/memtester", "/data/mem_test/mem_test.sh"]
+    assert mt.files[0].binary and not mt.files[1].binary
+    assert mt.generated()["/data/mem_test/config"] == b"SIZE=256M\nHOURS=10\n"
+    blob = tmp_path / "bin"
+    blob.write_bytes(b"\x7fELF\r\n\x00")
+    assert framework.PatchFile(blob, "/x", binary=True).data() == b"\x7fELF\r\n\x00"
+    assert framework.PatchFile(blob, "/x").data() == b"\x7fELF\n\x00"
+
+
+def test_hookless_patch_installed_without_hook_and_install_adds_none(tmp_path: Path):
+    script = tmp_path / "s.sh"
+    script.write_text("#!/bin/sh\n")
+    p = framework.Patch(id="m", title="m", summary="", box_dir="/data/m",
+                        files=[framework.PatchFile(script, "/data/m/s.sh")], hook_tag="m", pid_file="/data/m/pid")
+    out = f"FILE {p.files[0].md5()} /data/m/s.sh\nHOOK 0\nRUN no\n"
+    st = framework.status(Rx(out), p)
+    assert st["installed"] and st["up_to_date"] and not st["partial"]
+    rx = Rx()
+    framework.install(rx, Files(), p)
+    assert not any(">> /home/gx/local/user_script" in c for c in rx.cmds)
+    assert not any("setsid sh" in c for c in rx.cmds)
+
+
+@pytest.mark.parametrize("rc", [0, 4])
+def test_mem_test_script_counts_passes(tmp_path: Path, rc):
+    import os
+    import shutil
+    import subprocess
+
+    sh = shutil.which("sh")
+    if not sh:
+        pytest.skip("no POSIX sh")
+    d = tmp_path / "mem_test"
+    d.mkdir()
+    proc_dir = tmp_path / "proc"
+    (proc_dir / "sys/kernel/random").mkdir(parents=True)
+    (proc_dir / "sys/kernel/random/boot_id").write_text("boot-1\n")
+    (proc_dir / "uptime").write_text("100.00 50.00\n")
+    # Each fake pass sleeps 1 s; the 2 s budget allows one or two passes, then the run ends.
+    fake = tmp_path / "fake.sh"
+    fake.write_text(f"#!/bin/sh\necho \"FAILURE: 0x1 != 0x3 at offset 0x10.\"\nsleep 1\nexit {rc}\n", newline="\n")
+    (d / "config").write_text("SIZE=1M\nHOURS=1\nSECONDS_MAX=2\n", newline="\n")
+    fwd = lambda x: str(x).replace("\\", "/")
+    env = dict(os.environ, MT_DIR=fwd(d), MT_PROC=fwd(proc_dir), MT_BIN=f"sh {fwd(fake)}")
+    script = Path(framework.__file__).parent / "mem_test" / "mem_test.sh"
+    subprocess.run([sh, fwd(script)], env=env, timeout=30, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    rep = json.loads((d / "report.json").read_text())
+    assert rep["kind"] == "mem_test" and rep["state"] == "done" and rep["boot_id"] == "boot-1"
+    passes = rep["passes_ok"] + rep["passes_failed"]
+    assert 1 <= passes <= 3
+    assert rep["passes_failed"] == (passes if rc else 0)
+    log = (d / "log").read_text()
+    assert "start size=1M" in log and "done ok=" in log
+    if rc:
+        assert "FAILURE: 0x1 != 0x3" in rep["last_failures"]
+        assert "pass 1 FAILED rc=4" in log

@@ -7,8 +7,24 @@
   const state = { patches: [], status: {}, busy: null, steps: {}, reports: {} };
   const fa = (n) => Number(n || 0).toLocaleString("fa-IR");
 
+  function memReportHtml(r) {
+    const STATE = { running: "در حال اجرا", done: "تمام شد", stopped: "دستی متوقف شد" };
+    const bad = Number(r.passes_failed || 0) > 0;
+    const fails = String(r.last_failures || "").split("|").filter(Boolean);
+    return `<div class="pt-report">
+      <p class="pt-res ${bad ? "pt-warn" : "pt-ok"}">${bad
+        ? `خطای حافظه دیده شد: ${fa(r.passes_failed)} دور خراب و ${fa(r.passes_ok)} دور سالم.`
+        : `خطایی دیده نشد: ${fa(r.passes_ok)} دور سالم.`}</p>
+      <p>وضعیت: <b>${esc(STATE[r.state] || r.state)}</b> · حافظهٔ آزموده: <span class="ltr">${esc(r.size)}</span> ·
+        شروع ${esc(r.started)} · آخرین به‌روزرسانی ${esc(r.updated)}</p>
+      ${r.state === "running" ? `<p class="pt-meta">اگر «در حال اجرا» است ولی بالای کارت شناسهٔ فرایند نیست، رسیور وسط آزمایش راه‌اندازی دوباره شده است؛ گزارش <span class="ltr">/data/mem_test/log</span> را ببینید.</p>` : ""}
+      ${fails.length ? `<pre class="ltr">${esc(fails.join("\n"))}</pre>` : ""}
+    </div>`;
+  }
+
   function reportHtml(r) {
     if (r === undefined) return "";
+    if (r && r.kind === "mem_test") return memReportHtml(r);
     if (r === null) return `<p class="pt-note">هنوز گزارشی روی رسیور نیست. اولین اجرا پس از نصب (و تنظیم ساعت) انجام می‌شود؛ یا «اجرای فوری» را بزنید.</p>`;
     const w = r.would_apply || {};
     const src = r.source || {};

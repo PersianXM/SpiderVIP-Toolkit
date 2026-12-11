@@ -126,5 +126,43 @@ DISH_GUARD = Patch(
     ],
 )
 
-PATCHES: List[Patch] = [WATCHDOG, DISH_GUARD, FREQ_AUTO]
+MT_DIR = "/data/mem_test"
+MT_SIZE = "256M"   # of ~530 MB free on the box with the receiver app running (2026-12-11)
+MT_HOURS = 10
+# Built locally by tools/build_memtester.py (static ARM, from memtester 4.7.1 source); not in git.
+MT_BIN = TOOLKIT_ROOT / "build" / "memtester" / "memtester"
+
+MEM_TEST = Patch(
+    id="mem_test",
+    title="آزمایش حافظهٔ رسیور (memtester)",
+    summary=("حافظهٔ آزاد رسیور را چند ساعت با memtester می‌آزماید تا معلوم شود خرابی حافظه (RAM) علت Oopsهای کرنل هست یا نه. "
+             "فقط با «اجرای فوری» شروع می‌شود و با روشن شدن دوبارهٔ رسیور خودبه‌خود اجرا نمی‌شود."),
+    box_dir=MT_DIR,
+    files=[PatchFile(MT_BIN, f"{MT_DIR}/memtester", "755", binary=True),
+           PatchFile(TOOLKIT_ROOT / "spidervip" / "patches" / "mem_test" / "mem_test.sh", f"{MT_DIR}/mem_test.sh", "755")],
+    hook_tag="mem_test",
+    pid_file=f"{MT_DIR}/pid",
+    log_file=f"{MT_DIR}/log",
+    disable_flag=f"{MT_DIR}/disable",
+    generated=lambda: {f"{MT_DIR}/config": f"SIZE={MT_SIZE}\nHOURS={MT_HOURS}\n".encode()},
+    run_cmd=(f"if command -v setsid >/dev/null; then setsid sh {MT_DIR}/mem_test.sh; "
+             f"else nohup sh {MT_DIR}/mem_test.sh; fi"),
+    report_file=f"{MT_DIR}/report.json",
+    available=MT_BIN.exists(),
+    note="فایل memtester هنوز ساخته نشده است: python tools/build_memtester.py",
+    details=[
+        f"آزمایش: {MT_SIZE} از حافظه، دور پشت دور، حداکثر {MT_HOURS} ساعت",
+        "در این مدت: رسیور را روشن بگذارید؛ کامپیوتر لازم نیست روشن بماند",
+        "نتیجه: «نمایش گزارش» تعداد دورهای سالم و خراب را نشان می‌دهد",
+        "توقف: «حذف» آزمایش را متوقف و فایل‌هایش را پاک می‌کند",
+    ],
+    tech=[
+        "پوشه: /data/mem_test (memtester استاتیک ARM، mem_test.sh، config)",
+        "گزارش‌ها: /data/mem_test/log (هر دور با زمان، uptime و boot_id)، failures.txt، report.json",
+        "محدودیت: فقط حافظهٔ آزاد فضای کاربر آزموده می‌شود، نه حافظهٔ کرنل یا ناحیهٔ MMZ ویدئو (۱۰۰M)",
+        "پلن: docs/plans/receiver-freeze.md مورد ۴.۳ و ۲.۵",
+    ],
+)
+
+PATCHES: List[Patch] = [WATCHDOG, DISH_GUARD, FREQ_AUTO, MEM_TEST]
 BY_ID: Dict[str, Patch] = {p.id: p for p in PATCHES}
