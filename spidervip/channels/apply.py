@@ -565,12 +565,15 @@ class SafeApplyPipeline:
             self._steps.append(f"hd_guard: skipped (lamedb not readable: {exc})")
             return None
         keys = guard.check()  # raises for unknown types or an unreadable live_prog with HD services
-        if not keys:
+        if not keys and not guard.duplicates:
             return None
         # Bouquets are uploaded by Apply itself (stand-in applied to the staged files).
         guard.write_standin(bouquets_on_box=False)
         if keys:
             self._steps.append(f"hd_guard: {len(keys)} HEVC HD service(s) written as type 25 for the commit")
+        if guard.duplicates:
+            self._steps.append(f"hd_guard: {len(guard.duplicates)} exact duplicate channel entr(ies) dropped "
+                               "from lamedb (they would come back twice in favorites)")
         return guard
 
     # --- Motor/USALS across servicelistreload ------------------------------

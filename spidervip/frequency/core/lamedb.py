@@ -361,3 +361,65 @@ def bouquet_refs(text: str) -> List[str]:
     """The ``#SERVICE`` lines of a bouquet, normalised (upper-case, no line ends)."""
 
     return [ln.strip().upper() for ln in text.splitlines() if ln.strip().startswith("#SERVICE")]
+
+
+def dedupe_services(text: str) -> Tuple[str, List[Tuple[str, str, str]]]:
+    """Keep only the first of service entries with the same ``sid:ns:tsid:onid`` key *and* name.
+
+    Why (live box 2026-12-11): after a rescan, lamedb held 1936 entries for 1871
+    unique services. The reload rebuilds the favorites by key, so a favorite on
+    a key stored twice came back twice (list 1: SBC and Alkass four HD, 72 -> 74
+    entries) and verify rolled the update back. The reload already drops most
+    such copies itself; dropping them all before it makes the result exact.
+    The first entry is the one the favorites point at (lower record index).
+    Entries that share a key but have different names (a renamed channel, e.g.
+    "KSA SPORT1 HD" / "KSA SPORTS 1") are left alone: which one is current is
+    not known; :func:`ambiguous_keys` lists them.
+    Returns ``(new_text, removed)`` with ``(key, channel number, name)`` items.
+    """
+
+    lines = text.splitlines(keepends=True)
+    bare = [ln.rstrip("\r\n") for ln in lines]
+    seen = set()
+    drop = set()
+    removed: List[Tuple[str, str, str]] = []
+    for i in _services(bare):
+        p = bare[i].split(":")
+        if len(p) < 4:
+            continue
+        key = ":".join(p[:4]).lower()
+        ident = (key, bare[i + 1] if i + 1 < len(bare) else "")
+        if ident in seen:
+            drop.update((i, i + 1, i + 2))
+            removed.append((key, p[5] if len(p) > 5 else "", bare[i + 1] if i + 1 < len(bare) else ""))
+        else:
+            seen.add(ident)
+    if not drop:
+        return text, []
+    return "".join(ln for n, ln in enumerate(lines) if n not in drop), removed
+
+
+def ambiguous_keys(text: str) -> dict:
+    """``{key: [names]}`` of keys still stored more than once (after :func:`dedupe_services`)."""
+
+    lines = text.splitlines()
+    by: dict = {}
+    for i in _services(lines):
+        p = lines[i].split(":")
+        if len(p) >= 4:
+            by.setdefault(":".join(p[:4]).lower(), []).append(lines[i + 1] if i + 1 < len(lines) else "")
+    return {k: v for k, v in by.items() if len(v) > 1}
+
+
+def bouquet_keys(text: str) -> List[str]:
+    """``sid:ns:tsid:onid`` keys (lamedb form) of a bouquet's ``#SERVICE`` lines."""
+
+    out = []
+    for ln in text.splitlines():
+        if ln.startswith("#SERVICE "):
+            r = ln.strip()[len("#SERVICE "):].split(":")
+            try:
+                out.append(f"{int(r[3], 16):04x}:{int(r[6], 16):08x}:{int(r[4], 16):04x}:{int(r[5], 16):04x}")
+            except (IndexError, ValueError):
+                pass
+    return out

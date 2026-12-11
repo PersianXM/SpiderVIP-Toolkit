@@ -108,8 +108,12 @@ def test_verify_rolls_back_when_a_favorite_is_lost(tmp_path: Path):
     rc, out = _runner(d, env, "verify")
     assert rc == 2, out
     pending = json.loads((d / "pending.json").read_text(encoding="utf-8"))
-    assert any("favorites changed: userbouquet.1.tv" in p for p in pending["problems"])
+    assert any("favorites changed: userbouquet.1.tv" in p and "gone ['#SERVICE 1:0:1F:66" in p
+               for p in pending["problems"])
     assert (en / "userbouquet.1.tv").read_text(encoding="utf-8") == HD_FAV         # rolled back
+    failed = Path(pending["snapshot"]) / "failed_state"                          # kept for analysis
+    assert (failed / "enigma_db" / "userbouquet.1.tv").read_text(encoding="utf-8") == FA_FAV
+    assert (failed / "live_prog").exists()
 
 
 def test_verify_rolls_back_when_a_service_type_changes(tmp_path: Path):
@@ -213,3 +217,76 @@ def test_motor_ignores_leftover_satellite_slots():
     assert patched[liveprog.MOTOR_OFF] == 0x59                                  # real slot now USALS
     assert patched[2 * liveprog.REC + liveprog.MOTOR_OFF] == 0x58                # leftover untouched
     assert liveprog.motor_differences(patched, {"78.5E Ku-band Thaicom 6/8": (0x08, 0xFF)}) == []
+
+
+def _table(rows):
+    """rows: (sid, name, type, number, radio)."""
+    from spidervip.frequency.core import liveprog
+
+    out = bytearray()
+    for sid, name, t, num, radio in rows:
+        r = bytearray(liveprog.SVC_REC)
+        r[liveprog.SVC_SID:liveprog.SVC_SID + 2] = sid.to_bytes(2, "little")
+        r[liveprog.SVC_NUM:liveprog.SVC_NUM + 2] = num.to_bytes(2, "little")
+        r[liveprog.SVC_FLAGS] = 0x25 | (liveprog.SVC_RADIO if radio else 0)
+        r[liveprog.SVC_TYPE] = t
+        r[liveprog.SVC_MARK_OFF:liveprog.SVC_MARK_OFF + 3] = liveprog.SVC_MARK
+        r[liveprog.SVC_NAME:liveprog.SVC_NAME + len(name)] = name
+        out += r
+    return bytes(400) + bytes(out)
+
+
+def test_hd_restore_survives_table_compaction_and_two_copies():
+    """Live 2026-11-29 / 12-07: the reload dropped duplicate entries, so the HD
+    records moved up; thmanyah.4 is stored on two transponders (two records)."""
+
+    from spidervip.frequency.core import liveprog
+
+    before = _table([(1, b"Dup", 1, 1, False), (1, b"Dup", 1, 9, False),          # duplicate entry
+                     (4, b"thmanyah.4", 31, 3494, False), (4, b"thmanyah.4", 31, 3540, False),
+                     (7, b"Radio", 2, 5, True)])
+    after = _table([(1, b"Dup", 1, 1, False),                                       # copy dropped: shift
+                    (4, b"thmanyah.4", 25, 3494, False), (4, b"thmanyah.4", 25, 3540, False),
+                    (7, b"Radio", 2, 5, True)])
+    raw, restored, problems = liveprog.restore_service_types(before, after, {31: 25})
+    assert problems == [] and restored == ["thmanyah.4"]
+    assert [s["type"] for s in liveprog.services(raw) if s["sid"] == 4] == [31, 31]
+    # One copy turned radio by the import: still caught.
+    bad = _table([(1, b"Dup", 1, 1, False), (4, b"thmanyah.4", 25, 3494, False),
+                  (4, b"thmanyah.4", 31, 0, True), (7, b"Radio", 2, 5, True)])
+    assert liveprog.restore_service_types(before, bad, {31: 25})[2] == ["thmanyah.4: now marked radio"]
+    # Gone entirely: caught.
+    gone = _table([(1, b"Dup", 1, 1, False), (7, b"Radio", 2, 5, True)])
+    assert liveprog.restore_service_types(before, gone, {31: 25})[2] == ["thmanyah.4: record missing"]
+
+
+def test_dedupe_keeps_first_and_leaves_renamed_keys():
+    from spidervip.frequency.core import lamedb
+
+    text = HD_LAMEDB.replace("HD Channel\np:X\nend\n",
+                             "HD Channel\np:X\n"
+                             "0065:000a0000:0002:0001:1:9:0:0:0:0\nKept Channel\np:X\n"      # exact copy
+                             "0065:000a0000:0002:0001:1:8:0:0:0:0\nKept Channel Old\np:X\n"  # renamed
+                             "end\n")
+    new, removed = lamedb.dedupe_services(text)
+    assert removed == [("0065:000a0000:0002:0001", "9", "Kept Channel")]
+    assert "0065:000a0000:0002:0001:1:9:" not in new and "Kept Channel Old" in new
+    assert lamedb.ambiguous_keys(new) == {"0065:000a0000:0002:0001": ["Kept Channel", "Kept Channel Old"]}
+    assert lamedb.service_stats(new)["unique"] == lamedb.service_stats(text)["unique"]
+    assert lamedb.bouquet_keys(HD_FAV) == ["0064:000a0000:0001:0001", "0065:000a0000:0002:0001",
+                                           "0066:000a0000:0002:0001"]
+
+
+def test_apply_drops_exact_duplicate_entries_before_reload(tmp_path: Path):
+    d, en, env = _hd_box(tmp_path)
+    dup = HD_LAMEDB.replace("HD Channel\np:X\nend\n",
+                            "HD Channel\np:X\n0065:000a0000:0002:0001:1:9:0:0:0:0\nKept Channel\np:X\nend\n")
+    (en / "lamedb").write_text(dup, encoding="utf-8", newline="\n")
+    rc, out = _runner(d, env, "apply")
+    assert rc == 0, out
+    lam = (en / "lamedb").read_text(encoding="utf-8")
+    assert lam.count("Kept Channel") == 1
+    pending = json.loads((d / "pending.json").read_text(encoding="utf-8"))
+    assert pending["report"]["duplicates_removed"] == {"count": 1, "names": ["Kept Channel"]}
+    rc, out = _runner(d, env, "verify")
+    assert rc == 0, out

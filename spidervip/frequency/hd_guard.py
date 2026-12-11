@@ -37,6 +37,7 @@ class HdGuard:
         self.keys: List[str] = []
         self.restored: List[str] = []
         self.hd: List[list] = []
+        self.duplicates: list = []
         self._before_raw: Optional[bytes] = None
         self._before_md5 = ""
 
@@ -59,7 +60,9 @@ class HdGuard:
             raise HdGuardError("نوع سرویسی در lamedb هست که رسیور هنگام ثبت لیست نمی‌شناسد و آن کانال‌ها را از "
                                f"Favoriteها بیرون می‌اندازد: {unknown}. اعمال انجام نشد.")
         self._lamedb_text = text
-        _new, self.keys = lamedb.substitute_types(text)
+        # Exact duplicates would come back twice in favorites (live 2026-12-11).
+        self._deduped, self.duplicates = lamedb.dedupe_services(text)
+        _new, self.keys = lamedb.substitute_types(self._deduped)
         if not self.keys:  # nothing the importer would mangle: no restore needed
             return self.keys
         data = files.read(LIVE_PROG)
@@ -70,10 +73,10 @@ class HdGuard:
     def write_standin(self, *, bouquets_on_box: bool = True) -> None:
         """Write the stand-in type into lamedb (and the box's favorites)."""
 
-        if not self.keys:
+        if not self.keys and not self.duplicates:
             return
         files = self._files()
-        new, _ = lamedb.substitute_types(self._lamedb_text)
+        new, _ = lamedb.substitute_types(self._deduped)
         files.write(LAMEDB, new.encode("utf-8"))
         if bouquets_on_box:
             for path in self._bouquet_paths():
@@ -85,7 +88,7 @@ class HdGuard:
     def undo_standin(self) -> None:
         """Put the original lamedb back (a failure before the reload; best effort)."""
 
-        if self.keys and getattr(self, "_lamedb_text", None) is not None:
+        if (self.keys or getattr(self, "duplicates", None)) and getattr(self, "_lamedb_text", None) is not None:
             try:
                 self._files().write(LAMEDB, self._lamedb_text.encode("utf-8"))
             except Exception:  # noqa: BLE001
@@ -120,8 +123,11 @@ class HdGuard:
             raise HdGuardError("کانال‌های HD پس از ثبت لیست درست برنگشتند: " + "؛ ".join(problems[:6]))
         if raw != raw0:
             files.write(LIVE_PROG, liveprog.pack(raw))
-        self.hd = [[s["sid"], s["name"].hex(), s["type"]] for s in liveprog.services(raw)
-                   if s["type"] in lamedb.STANDIN_TYPES and not s["radio"]]
+        self.hd = []
+        for s in liveprog.services(raw):
+            item = [s["sid"], s["name"].hex(), s["type"]]
+            if s["type"] in lamedb.STANDIN_TYPES and not s["radio"] and s["number"] and item not in self.hd:
+                self.hd.append(item)
         if self.keys:
             inv = {v: k for k, v in lamedb.STANDIN_TYPES.items()}
             text = files.read(LAMEDB).decode("utf-8", "replace")
@@ -145,10 +151,12 @@ class HdGuard:
 
         if not self.hd:
             return []
-        now = {(s["sid"], s["name"].hex()): s for s in liveprog.services(liveprog.unpack(self._files().read(LIVE_PROG)))}
+        now: Dict[tuple, list] = {}
+        for s in liveprog.services(liveprog.unpack(self._files().read(LIVE_PROG))):
+            now.setdefault((s["sid"], s["name"].hex(), s["type"]), []).append(s)
         lost = []
         for sid, h, t in self.hd:
-            s = now.get((sid, h))
-            if not (s and s["type"] == t and not s["radio"] and s["number"]):
+            recs = now.get((sid, h, t), [])
+            if not recs or any(r["radio"] or not r["number"] for r in recs):
                 lost.append(bytes.fromhex(h).decode("utf-8", "replace"))
         return lost

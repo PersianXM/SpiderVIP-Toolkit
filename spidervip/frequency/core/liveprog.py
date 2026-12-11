@@ -215,35 +215,42 @@ def restore_service_types(before: bytes, after: bytes, standin: Dict[int, int],
     ``before`` marks them radio (repair of an earlier reload's damage).
     """
 
+    # Matched by (sid, name), not by record index: the reload drops duplicate
+    # lamedb entries and compacts the table, so later records shift (live
+    # 2026-11-29 / 12-07: 121 duplicate entries after a rescan moved the
+    # thmanyah HD records and every apply rolled back). A channel stored on two
+    # transponders has two records with the same key; all of them are checked.
     force = set(force)
-    pre = services(before)
-    for s in pre:
-        if (s["sid"], s["name"]) in force:
-            s["radio"] = False
-    post = services(after)
+    wanted: Dict[Tuple[int, bytes], Tuple[int, bool]] = {}
+    for s in services(before):
+        key = (s["sid"], s["name"])
+        if s["type"] in standin and (not s["radio"] or key in force):
+            real, numbered = wanted.get(key, (s["type"], False))
+            wanted[key] = (real, numbered or bool(s["number"]) or key in force)
+    post: Dict[Tuple[int, bytes], List[dict]] = {}
+    for s in services(after):
+        post.setdefault((s["sid"], s["name"]), []).append(s)
     buf = bytearray(after)
     restored, problems = [], []
-    if len(pre) != len(post):
-        if any(s["type"] in standin and not s["radio"] for s in pre):
-            problems.append(f"service table size changed {len(pre)} -> {len(post)}")
-        return bytes(buf), restored, problems
-    for a, b in zip(pre, post):
-        if a["type"] not in standin or a["radio"]:
+    for key, (real, numbered) in wanted.items():
+        label = key[1].decode("utf-8", "replace")
+        recs = [s for s in post.get(key, []) if s["type"] in (real, standin[real])]
+        if not recs:
+            other = post.get(key)
+            problems.append(f"{label}: type {other[0]['type']} (expected {standin[real]})" if other
+                            else f"{label}: record missing")
             continue
-        label = a["name"].decode("utf-8", "replace")
-        if (b["sid"], b["name"]) != (a["sid"], a["name"]):
-            problems.append(f"{label}: record moved")
-        elif b["radio"]:
+        bad = [s for s in recs if s["radio"]]
+        if bad:
             problems.append(f"{label}: now marked radio")
-        elif a["number"] and not b["number"] and (a["sid"], a["name"]) not in force:
+            continue
+        if numbered and any(not s["number"] for s in recs):
             problems.append(f"{label}: channel number lost")
-        elif b["type"] == a["type"]:
-            restored.append(label)  # nothing to do (box kept it)
-        elif b["type"] != standin[a["type"]]:
-            problems.append(f"{label}: type {b['type']} (expected {standin[a['type']]})")
-        else:
-            buf[b["off"] + SVC_TYPE] = a["type"]
-            restored.append(label)
+            continue
+        for s in recs:
+            if s["type"] != real:
+                buf[s["off"] + SVC_TYPE] = real
+        restored.append(label)
     return bytes(buf), restored, problems
 
 

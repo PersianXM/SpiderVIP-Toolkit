@@ -242,10 +242,29 @@ def rewrite_exports(keys):
 
 
 def hd_services(raw):
-    """``[[sid, name hex, type]]`` of TV services whose type needs the stand-in (for verify)."""
+    """``[[sid, name hex, type]]`` of TV services whose type needs the stand-in (for verify; one per key)."""
 
-    return [[s["sid"], s["name"].hex(), s["type"]] for s in liveprog.services(raw)
-            if s["type"] in lamedb_mod.STANDIN_TYPES and not s["radio"]]
+    out = []
+    for s in liveprog.services(raw):
+        item = [s["sid"], s["name"].hex(), s["type"]]
+        if s["type"] in lamedb_mod.STANDIN_TYPES and not s["radio"] and s["number"] and item not in out:
+            out.append(item)
+    return out
+
+
+def hd_lost(raw, expected):
+    """Names from ``expected`` (see :func:`hd_services`) with no record of that type, or one that
+    is radio or has no number. A channel stored twice has two records; all must be TV."""
+
+    now = {}
+    for s in liveprog.services(raw):
+        now.setdefault((s["sid"], s["name"].hex(), s["type"]), []).append(s)
+    lost = []
+    for sid, h, t in expected:
+        recs = now.get((sid, h, t), [])
+        if not recs or any(r["radio"] or not r["number"] for r in recs):
+            lost.append(bytes.fromhex(h).decode("utf-8", "replace"))
+    return lost
 
 
 def reload_and_restore(motor_target, force=(), keys=()):
@@ -282,8 +301,10 @@ def hd_guard(lam, new_lam, bouquets):
     """
 
     text = new_lam.decode("utf-8", "replace")
+    # Exact duplicates (same key and name) would come back twice in favorites (2026-12-11).
+    deduped, dups = lamedb_mod.dedupe_services(text)
     # FA_TEST_NO_STANDIN: tests only — reload without the stand-in, like before 2026-11-20.
-    sub_text, keys = lamedb_mod.substitute_types(text, {} if os.environ.get("FA_TEST_NO_STANDIN") else None)
+    sub_text, keys = lamedb_mod.substitute_types(deduped, {} if os.environ.get("FA_TEST_NO_STANDIN") else None)
     out, exp_refs, before_refs = {}, {}, {}
     for path in bouquet_files():
         orig = read_bytes(path)
@@ -294,7 +315,7 @@ def hd_guard(lam, new_lam, bouquets):
         sub, n = lamedb_mod.substitute_bouquet_types(intended, keys)
         if path in bouquets or n:
             out[path] = sub.encode("utf-8")
-    return {"lamedb": sub_text.encode("utf-8"), "keys": keys, "bouquets": out,
+    return {"lamedb": sub_text.encode("utf-8"), "keys": keys, "bouquets": out, "duplicates": dups,
             "expect": {"types_expected": lamedb_mod.service_types(text),
                        "types_before": lamedb_mod.service_types(lam.decode("utf-8", "replace")),
                        "bouquets_expected": exp_refs, "bouquets_before": before_refs}}
@@ -313,8 +334,25 @@ def list_problems(types_want, bouquets_want):
         path = os.path.join(ENIGMA, name)
         now = lamedb_mod.bouquet_refs(read_bytes(path).decode("utf-8", "replace")) if os.path.exists(path) else []
         if now != refs:
-            problems.append(f"favorites changed: {name} ({len(refs)} -> {len(now)} entries)")
+            gone = [r for r in refs if r not in now][:4]
+            added = [r for r in now if r not in refs][:4]
+            problems.append(f"favorites changed: {name} ({len(refs)} -> {len(now)} entries; "
+                            f"gone {gone}; added {added})")
     return problems
+
+
+def keep_failed_state(snapshot):
+    """Copy what the box came up with (live_prog + export) next to the snapshot, so a
+    failed verify can be analysed after the rollback (added 2026-12-11)."""
+
+    d = os.path.join(snapshot, "failed_state")
+    try:
+        os.makedirs(d, exist_ok=True)
+        shutil.copy2(LIVE_PROG, os.path.join(d, "live_prog"))
+        shutil.copytree(ENIGMA, os.path.join(d, "enigma_db"), dirs_exist_ok=True)
+        sync()
+    except Exception as exc:  # noqa: BLE001 — never block the rollback on this
+        log(f"could not keep the failed state: {exc}")
 
 
 def wait_stable(path, timeout=60.0, stable_for=6.0, step=1.0):
@@ -506,6 +544,8 @@ def apply():
     targets, new_lam, removed_keys = cr["targets"], cr["new_lam"], cr["removed_keys"]
     bouquets, fav_removed = cr["bouquets"], cr["fav_removed"]
     guard = hd_guard(lam, new_lam, bouquets)
+    rep["duplicates_removed"] = {"count": len(guard["duplicates"]),
+                                 "names": sorted({n for _k, _num, n in guard["duplicates"]})[:40]}
     rep["channel_removal"] = {"tps": len(targets), "channels": cr["channels_removed"],
                               "favorite_entries": fav_removed,
                               "names": channel_names(lam, cr["removed_services"])}
@@ -521,7 +561,7 @@ def apply():
         f"channels removed {ch_before - ch_expected}, favorite entries removed {fav_removed}")
     try:
         write_atomic(SAT_XML, res["xml"])
-        if removed_keys or guard["keys"]:
+        if removed_keys or guard["keys"] or guard["duplicates"]:
             write_atomic(LAMEDB, guard["lamedb"])
         for path, data in guard["bouquets"].items():
             write_atomic(path, data)
@@ -711,13 +751,10 @@ def verify():
         problems += list_problems(pending.get("types_expected"), pending.get("bouquets_expected"))
         if pending.get("hd_services"):  # the box's own DB, not only its export
             try:
-                now = {(s["sid"], s["name"].hex()): s for s in liveprog.services(liveprog.unpack(read_bytes(LIVE_PROG)))}
+                lost = hd_lost(liveprog.unpack(read_bytes(LIVE_PROG)), pending["hd_services"])
             except Exception as exc:  # noqa: BLE001
-                now = {}
+                lost = []
                 problems.append(f"live_prog unreadable: {exc}")
-            lost = [bytes.fromhex(h).decode("utf-8", "replace") for sid, h, t in pending["hd_services"]
-                    if not (now.get((sid, h)) and now[(sid, h)]["type"] == t and not now[(sid, h)]["radio"]
-                            and now[(sid, h)]["number"])]
             if lost:
                 problems.append(f"HD services not TV in live_prog: {', '.join(lost[:6])}")
     else:
@@ -725,6 +762,7 @@ def verify():
 
     if pending["stage"] == "applied" and problems:
         log("verify FAILED, rolling back: " + "; ".join(problems))
+        keep_failed_state(pending["snapshot"])
         restore_snapshot(pending["snapshot"])
         pending.update(stage="rolled_back", problems=problems, rollback_time=now_iso())
         write_json(PENDING, pending)

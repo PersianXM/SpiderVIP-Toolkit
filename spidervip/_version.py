@@ -6,4 +6,4 @@ Bump rules (see docs/conventions/VERSIONING.md):
 - PATCH — fixes, polish, docs that affect the running app
 """
 
-__version__ = "0.18.1"
+__version__ = "0.18.4"
