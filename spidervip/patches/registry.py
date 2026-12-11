@@ -31,7 +31,7 @@ WATCHDOG = Patch(
     ],
     tech=[
         "فایل: /data/audio_watch/audio_watch.sh — اجرا از /home/gx/local/user_script",
-        "گزارش‌ها: /data/audio_watch/log، event_*.txt و kmsg (حجم محدود)",
+        "گزارش‌ها: /data/audio_watch/log، event_*.txt، hang_*.txt (Power بی‌جواب) و kmsg (حجم محدود)",
     ],
 )
 

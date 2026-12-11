@@ -52,6 +52,19 @@
 # without the MIN_UPTIME wait. The MAX_STREAK limit still applies. An Oops
 # from before this script started is only logged. AW_OOPS_REBOOT=0 turns
 # the reboot off; the Oops is then only logged.
+#
+# Unanswered Power key (evidence only, never a reboot): a healthy box
+# logs "PM: suspend entry" about 8 s after the Power key and goes to
+# standby. On 2026-11-18 and 2026-12-11 the player app hung (probably on
+# IPTV) and ignored Power for an hour, while the kernel, audio DMA and
+# this script kept running, so none of the triggers above fired and
+# nothing was saved before the owner cut the power. When a Power key in
+# the saved kernel log is still unanswered POWER_WAIT seconds later (no
+# suspend line after it, and this script still alive), a hang_*.txt
+# snapshot is saved: player threads with their state, CPU time sampled
+# twice, wchan and syscall, avplay00, sound0, demux and the kernel log.
+# At most one per POWER_GAP seconds; the last HANG_KEEP are kept.
+# AW_POWER_KEYS="" turns it off.
 
 D=${AW_DIR:-/data/audio_watch}
 PROC=${AW_PROC:-/proc}
@@ -70,6 +83,11 @@ OOPS_REBOOT=${AW_OOPS_REBOOT:-1}
 OOPS_WAIT=${AW_OOPS_WAIT:-3}
 AV_CHECKS=${AW_AV_CHECKS:-2}
 AV_CAT=${AW_AV_CAT:-cat}
+# Codes as the kernel prints them in "conversion key [0x...]", separated by |.
+POWER_KEYS=${AW_POWER_KEYS-0x0af559a6}
+POWER_WAIT=${AW_POWER_WAIT:-30}
+POWER_GAP=${AW_POWER_GAP:-120}
+HANG_KEEP=${AW_HANG_KEEP:-6}
 
 # Keep running after the Telnet session that started it closes.
 trap '' HUP
@@ -205,6 +223,69 @@ save_evidence() {
     ls -t "$D"/event_*.txt 2>/dev/null | sed -n '6,$p' | while read -r old; do rm -f "$old"; done
 }
 
+# Kernel time (us since boot) of the last Power key in this boot's part of
+# the saved kernel log that no "PM: suspend" line followed; empty if none.
+# The tap writes each boot from time 0, so a drop in time starts a new boot.
+last_power_us() {
+    cat "$D/kmsg.old" "$D/kmsg" 2>/dev/null | awk -F, -v keys="$POWER_KEYS" '
+        /^[0-9]+,[0-9]+,[0-9]+,/ {
+            t = $3 + 0
+            if (t + 1000000 < prev) p = ""
+            prev = t
+            if ($0 ~ /PM: suspend/) p = ""
+            else if ($0 ~ /conversion key \[/ && match($0, "\\[(" keys ")\\]")) p = t
+        }
+        END { print p }'
+}
+
+# The process table of the player, twice 2 s apart: state and CPU ticks
+# (utime stime) per thread, so a spinning or stuck thread shows.
+thread_sample() {
+    for t in "$PROC/$1"/task/*; do
+        s=$(cat "$t/stat" 2>/dev/null)
+        s=${s#*) }
+        set -- $s
+        echo "S ${t##*/} $1 ${12} ${13} $(cat "$t/comm" 2>/dev/null)"
+    done
+}
+
+save_hang() {
+    f="$D/hang_$(date +%Y%m%d_%H%M%S).txt"
+    {
+        echo "power key at up=$1 s unanswered; now uptime $(cat "$PROC/uptime")"
+        echo "loadavg $(cat "$PROC/loadavg" 2>/dev/null)"
+        echo "tainted $(cat "$PROC/sys/kernel/tainted" 2>/dev/null)"
+        grep -E 'aiao|dmx|vdec|dwc_otg|ir' "$PROC/interrupts"
+        P=$(pidof bianbiang 2>/dev/null)
+        if [ -n "$P" ]; then
+            echo "bianbiang=$P $(grep -E 'Threads|State|VmRSS' "$PROC/$P/status" 2>/dev/null | tr '\n' ' ')"
+            echo "--- threads (tid state utime stime name), sample 1"
+            thread_sample "$P"
+            sleep 2
+            echo "--- sample 2"
+            thread_sample "$P"
+            echo "--- wchan syscall"
+            for t in "$PROC/$P"/task/*; do
+                echo "T ${t##*/} $(cat "$t/wchan" 2>/dev/null) $(cat "$t/syscall" 2>/dev/null)"
+            done
+        fi
+        echo "--- processes"
+        ps -ef 2>/dev/null || ps
+        # /proc/msp reads can block on a wedged player: background, 2 s.
+        echo "--- avplay00"
+        ( ( $AV_CAT "$PROC/msp/avplay00"; echo "avplay00 exit=$?" ) 2>&1 & ); sleep 2
+        echo "--- sound0"
+        ( ( cat "$PROC/msp/sound0"; echo "sound0 exit=$?" ) 2>&1 & ); sleep 2
+        echo "--- demux"
+        ( grep -E '^ *128 ' "$PROC/msp/demux_port" 2>/dev/null & )
+        ( grep -E '^ +0 ' "$PROC/msp/demux_chanbuf" 2>/dev/null & ); sleep 1
+        echo "--- kmsg"
+        cat "$D/kmsg.old" "$D/kmsg" 2>/dev/null | tail -n 300
+    } > "$f" 2>&1
+    ls -t "$D"/hang_*.txt 2>/dev/null | sed -n "$((HANG_KEEP + 1)),\$p" | while read -r old; do rm -f "$old"; done
+    echo "$f"
+}
+
 # The pending mark is left only by our own reboot. Without it the last
 # boot ended normally, so earlier auto reboots no longer count as in a row.
 if [ -e "$D/pending" ]; then
@@ -236,6 +317,10 @@ held=0
 unread=0
 avs=-
 healthy_logged=0
+# A Power key from before this copy started (a reinstall mid-boot) is not
+# news: mark it handled.
+power_done=$(last_power_us)
+power_last=""
 while :; do
     sleep "$INTERVAL"
     up=$(uptime_s)
@@ -261,6 +346,20 @@ while :; do
             log "kernel Oops (tainted=$tainted), rebooting, streak=$streak"
             $REBOOT
             exit 0
+        fi
+    fi
+    if [ -n "$POWER_KEYS" ]; then
+        pk=$(last_power_us)
+        if [ -n "$pk" ] && [ "$pk" != "$power_done" ]; then
+            pk_s=$((pk / 1000000))
+            if [ $((up - pk_s)) -ge "$POWER_WAIT" ]; then
+                power_done=$pk
+                if [ -z "$power_last" ] || [ $((up - power_last)) -ge "$POWER_GAP" ]; then
+                    power_last=$up
+                    hf=$(save_hang "$pk_s")
+                    log "power key at up=$pk_s unanswered, saved ${hf##*/}"
+                fi
+            fi
         fi
     fi
     ai=$(aiao_count)
