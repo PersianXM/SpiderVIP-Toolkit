@@ -14,8 +14,8 @@ AW_DIR = "/data/audio_watch"
 WATCHDOG = Patch(
     id="audio_watch",
     title="نگهبان فریز صوتی",
-    summary=("وقتی خروجی صدای رسیور قفل شود (یا کرنل Oops بدهد) شواهد را ذخیره می‌کند و رسیور را خودکار "
-             "راه‌اندازی دوباره می‌کند. بعد از رفع ریشهٔ فریز دیگر لازم نیست."),
+    summary=("وقتی خروجی صدای رسیور قفل شود، کرنل Oops بدهد یا برنامهٔ رسیور به دکمهٔ Power جواب ندهد، "
+             "شواهد را ذخیره می‌کند و رسیور را خودکار راه‌اندازی دوباره می‌کند. بعد از رفع ریشهٔ فریز دیگر لازم نیست."),
     box_dir=AW_DIR,
     files=[PatchFile(TOOLKIT_ROOT / "tools" / "audio_watch.sh", f"{AW_DIR}/audio_watch.sh", "755")],
     hook_tag="audio_watch",

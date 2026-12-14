@@ -53,7 +53,7 @@
 # from before this script started is only logged. AW_OOPS_REBOOT=0 turns
 # the reboot off; the Oops is then only logged.
 #
-# Unanswered Power key (evidence only, never a reboot): a healthy box
+# Unanswered Power key (evidence; reboot only as below): a healthy box
 # logs "PM: suspend entry" about 8 s after the Power key and goes to
 # standby. On 2026-11-18 and 2026-12-11 the player app hung (probably on
 # IPTV) and ignored Power for an hour, while the kernel, audio DMA and
@@ -65,6 +65,16 @@
 # twice, wchan and syscall, avplay00, sound0, demux and the kernel log.
 # At most one per POWER_GAP seconds; the last HANG_KEEP are kept.
 # AW_POWER_KEYS="" turns it off.
+#
+# Reboot on that hang (owner's decision 2026-12-14): on 2026-12-14 the
+# hang came on a DVB channel. One player thread, with far more CPU time
+# than the idle workers, sat in sem_wait() with no timeout on a semaphore
+# that was never posted; the same thread did the same on 2026-11-10. So
+# after the snapshot the script looks for a player thread that waits on a
+# futex, has at least HANG_MIN_TICKS of CPU time, and has not used one
+# tick in HANG_CONFIRM seconds. If one is found and the Power key is still
+# unanswered, it reboots, within the same MAX_STREAK limit. Without such a
+# thread it only logs. AW_HANG_REBOOT=0 turns the reboot off.
 
 D=${AW_DIR:-/data/audio_watch}
 PROC=${AW_PROC:-/proc}
@@ -88,6 +98,9 @@ POWER_KEYS=${AW_POWER_KEYS-0x0af559a6}
 POWER_WAIT=${AW_POWER_WAIT:-30}
 POWER_GAP=${AW_POWER_GAP:-120}
 HANG_KEEP=${AW_HANG_KEEP:-6}
+HANG_REBOOT=${AW_HANG_REBOOT:-1}
+HANG_CONFIRM=${AW_HANG_CONFIRM:-20}
+HANG_MIN_TICKS=${AW_HANG_MIN_TICKS:-1000}
 
 # Keep running after the Telnet session that started it closes.
 trap '' HUP
@@ -286,6 +299,34 @@ save_hang() {
     echo "$f"
 }
 
+# "tid ticks" for each player thread that waits on a futex and has at
+# least HANG_MIN_TICKS of CPU time (utime + stime).
+futex_threads() {
+    fp=$1
+    for t in "$PROC/$fp"/task/*; do
+        [ "$(cat "$t/wchan" 2>/dev/null)" = futex_wait_queue_me ] || continue
+        s=$(cat "$t/stat" 2>/dev/null)
+        s=${s#*) }
+        set -- $s
+        n=$(( ${12:-0} + ${13:-0} ))
+        [ "$n" -ge "$HANG_MIN_TICKS" ] && echo "${t##*/} $n"
+    done
+}
+
+# Prints the tid of a player thread stuck on a futex: listed by
+# futex_threads now and HANG_CONFIRM seconds later with the same CPU time.
+stuck_thread() {
+    sp=$(pidof bianbiang 2>/dev/null)
+    [ -n "$sp" ] || return 0
+    a=$(futex_threads "$sp")
+    [ -n "$a" ] || return 0
+    sleep "$HANG_CONFIRM"
+    b=$(futex_threads "$sp")
+    echo "$a" | B="$b" awk '
+        BEGIN { n = split(ENVIRON["B"], L, "\n"); for (i = 1; i <= n; i++) s[L[i]] = 1 }
+        NF == 2 && ($0 in s) { print $1; exit }'
+}
+
 # The pending mark is left only by our own reboot. Without it the last
 # boot ended normally, so earlier auto reboots no longer count as in a row.
 if [ -e "$D/pending" ]; then
@@ -358,6 +399,22 @@ while :; do
                     power_last=$up
                     hf=$(save_hang "$pk_s")
                     log "power key at up=$pk_s unanswered, saved ${hf##*/}"
+                    if [ "$HANG_REBOOT" != 0 ]; then
+                        st=$(stuck_thread)
+                        if [ -z "$st" ]; then
+                            log "power hang: no stuck player thread, not rebooting"
+                        elif [ -z "$(last_power_us)" ]; then
+                            log "power hang: suspend came after all, not rebooting"
+                        elif [ "$streak" -ge "$MAX_STREAK" ]; then
+                            log "power hang (thread $st stuck) but $streak auto reboots in a row, not rebooting"
+                        else
+                            streak=$((streak + 1))
+                            echo "$streak" > "$D/streak"
+                            log "power hang confirmed (thread $st stuck ${HANG_CONFIRM}s), rebooting, streak=$streak"
+                            $REBOOT
+                            exit 0
+                        fi
+                    fi
                 fi
             fi
         fi
